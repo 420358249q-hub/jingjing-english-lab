@@ -54,7 +54,7 @@ const app = createApp({
     });
 
     // ---- 版本升级推送与使用说明书 ----
-    const CURRENT_VERSION = '2.2.0';
+    const CURRENT_VERSION = '2.3.0';
     const showUpdateModal = ref(false);
     const showManualModal = ref(false);
 

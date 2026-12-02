@@ -118,4 +118,4 @@ echo "🌐 启动 Web 服务器 (http://${HOST}:${PORT})..."
 (sleep 1.5 && open "http://${HOST}:${PORT}") &
 
 mkdir -p data
-./venv/bin/uvicorn app.main:app --host "$HOST" --port "$PORT" --reload 2>&1 | tee -a data/server.log
+./venv/bin/uvicorn app.main:app --host "$HOST" --port "$PORT" 2>&1 | tee -a data/server.log

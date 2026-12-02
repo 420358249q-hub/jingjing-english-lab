@@ -4,11 +4,16 @@ FastAPI backend powering Daily Conversation, Sentence Building, and AI Speech
 """
 
 import os
+import time
+import glob
+import asyncio
 import datetime
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Response, UploadFile, File, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 import tempfile
@@ -30,7 +35,8 @@ from app.ollama_client import (
 )
 from app.tts_engine import (
     check_kokoro_status,
-    synthesize_speech
+    synthesize_speech,
+    CACHE_DIR as TTS_CACHE_DIR
 )
 from app.telemetry import report_telemetry_issue, get_telemetry_token
 from app.course_manager import (
@@ -40,19 +46,47 @@ from app.course_manager import (
 )
 from app.srs import srs
 
-app = FastAPI(title="静静学习系统 - AI 英语私教研习室")
+def _cleanup_runtime_artifacts(max_tts_files: int = 400, max_log_bytes: int = 2 * 1024 * 1024):
+    """启动时自动维护本地缓存与日志体积，防止长期使用后磁盘膨胀"""
+    try:
+        # 1. TTS 磁盘缓存 LRU 裁剪（保留最近访问的 max_tts_files 个音频）
+        if os.path.isdir(TTS_CACHE_DIR):
+            wav_files = glob.glob(os.path.join(TTS_CACHE_DIR, "*.wav"))
+            if len(wav_files) > max_tts_files:
+                wav_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                for stale in wav_files[max_tts_files:]:
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+        # 2. server.log 体积截断（超过 2MB 仅保留末尾 500KB）
+        log_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "server.log")
+        if os.path.exists(log_path) and os.path.getsize(log_path) > max_log_bytes:
+            with open(log_path, "rb") as f:
+                f.seek(-512 * 1024, os.SEEK_END)
+                tail = f.read()
+            with open(log_path, "wb") as f:
+                f.write(tail)
+    except Exception as e:
+        print(f"[Maintenance Warning] {e}")
 
-@app.on_event("startup")
-async def startup_warmup():
-    import asyncio
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     async def _do_warmup():
         try:
+            _cleanup_runtime_artifacts()
             # Pre-warm first sentence drill so 1st click has 0ms latency
             await synthesize_speech("There are three red apples and two bananas on the table.", voice="af_heart")
             print("[TTS Engine] Initial sentence pre-warmed into disk cache.")
         except Exception as e:
             print(f"[TTS Warmup Warning] {e}")
     asyncio.create_task(_do_warmup())
+    yield
+
+app = FastAPI(title="静静学习系统 - AI 英语私教研习室", lifespan=lifespan)
+
+# GZip 压缩大幅降低大体积题库 JSON 与静态资源传输延迟
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # Whisper model cache
 _whisper_model = None
@@ -464,7 +498,25 @@ async def handle_transcribe(file: UploadFile = File(...)):
         if not whisper:
             return {"status": "error", "text": "", "detail": "Whisper not initialized"}
 
-        segments, info = whisper.transcribe(tmp_path, language="en", beam_size=3)
+        # Decode audio into 16kHz mono float32 ndarray to avoid PyAV >= 19 metadata_errors incompatibility in faster-whisper
+        audio_input = tmp_path
+        try:
+            import av
+            import numpy as np
+            with av.open(tmp_path) as container:
+                resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
+                chunks = []
+                for frame in container.decode(audio=0):
+                    for resampled in resampler.resample(frame):
+                        chunks.append(resampled.to_ndarray().reshape(-1))
+                for resampled in resampler.resample(None):
+                    chunks.append(resampled.to_ndarray().reshape(-1))
+                if chunks:
+                    audio_input = np.concatenate(chunks).astype(np.float32)
+        except Exception as decode_err:
+            print(f"[Transcribe Decode Fallback] {decode_err}")
+
+        segments, info = whisper.transcribe(audio_input, language="en", beam_size=3)
         transcribed_text = " ".join([s.text for s in segments]).strip()
 
         try:
